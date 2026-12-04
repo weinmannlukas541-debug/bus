@@ -1,0 +1,6 @@
+{
+  "name": "OstalbTicket Bus-POS",
+  "description": "Digitales Busticket- und Fahrscheindrucker-System nach OstalbMobil-Vorbild mit Bluetooth-Bondrucker-Anbindung (ESC/POS), Zonentarif-Rechner und Tablet-Optimierung.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
