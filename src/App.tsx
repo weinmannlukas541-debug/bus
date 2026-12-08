@@ -42,13 +42,18 @@ import {
   TicketProduct,
 } from './types/ticketing';
 import {
+  buildShiftHtmlForPassPrnt,
   buildShiftReportEscPos,
   buildTestPrintEscPos,
   buildTicketEscPos,
+  buildTicketHtmlForPassPrnt,
   connectBluetoothPrinter,
   connectSerialPrinter,
   disconnectPrinter,
+  downloadEscPosFile,
   sendBytesToPrinter,
+  sendBytesViaHttpBridge,
+  triggerStarPassPrnt,
 } from './utils/escpos';
 import { ThermalReceiptPreview } from './components/ThermalReceiptPreview';
 import { PrinterModal } from './components/PrinterModal';
@@ -151,6 +156,9 @@ export default function App() {
     let savedCut = true;
     let savedQr = true;
     let savedAscii = false;
+    let savedBridgeUrl = '';
+    let savedMode: PrinterStatus['mode'] = 'disconnected';
+    let savedDeviceName: string | null = null;
     try {
       const raw = localStorage.getItem(STORAGE_PRINTER_PREFS_KEY);
       if (raw) {
@@ -159,17 +167,24 @@ export default function App() {
         if (typeof parsed.autoCut === 'boolean') savedCut = parsed.autoCut;
         if (typeof parsed.printQrCode === 'boolean') savedQr = parsed.printQrCode;
         if (typeof parsed.useAsciiFallback === 'boolean') savedAscii = parsed.useAsciiFallback;
+        if (typeof parsed.bridgeUrl === 'string') savedBridgeUrl = parsed.bridgeUrl;
+        if (parsed.mode === 'airprint' || parsed.mode === 'passprnt' || parsed.mode === 'bridge') {
+          savedMode = parsed.mode;
+          savedDeviceName =
+            typeof parsed.deviceName === 'string' ? parsed.deviceName : null;
+        }
       }
     } catch {
       // Ignore
     }
     return {
-      mode: 'disconnected',
-      deviceName: null,
+      mode: savedMode,
+      deviceName: savedDeviceName,
       paperWidth: savedWidth,
       autoCut: savedCut,
       printQrCode: savedQr,
       useAsciiFallback: savedAscii,
+      bridgeUrl: savedBridgeUrl,
       isPrinting: false,
       lastError: null,
     };
@@ -186,6 +201,12 @@ export default function App() {
             autoCut: next.autoCut,
             printQrCode: next.printQrCode,
             useAsciiFallback: next.useAsciiFallback,
+            bridgeUrl: next.bridgeUrl,
+            mode:
+              next.mode === 'airprint' || next.mode === 'passprnt' || next.mode === 'bridge'
+                ? next.mode
+                : 'disconnected',
+            deviceName: next.deviceName,
           })
         );
       } catch {
@@ -444,23 +465,43 @@ export default function App() {
     }
   };
 
+  const handleSelectIPadMode = (
+    mode: 'airprint' | 'passprnt' | 'bridge',
+    deviceName: string
+  ) => {
+    updatePrinterSettings({
+      mode,
+      deviceName,
+      lastError: null,
+    });
+    setFeedbackBanner({
+      type: 'success',
+      text: `Druck-Modus "${deviceName}" aktiviert.`,
+    });
+  };
+
   const handleDisconnectPrinter = async () => {
     await disconnectPrinter();
-    setPrinterStatus((prev) => ({
-      ...prev,
+    updatePrinterSettings({
       mode: 'disconnected',
       deviceName: null,
       lastError: null,
-    }));
+    });
   };
 
   const handleTestPrint = async () => {
-    if (printerStatus.mode === 'disconnected') {
+    if (printerStatus.mode === 'disconnected' || printerStatus.mode === 'airprint') {
       setFeedbackBanner({
         type: 'info',
-        text: 'Kein Bluetooth/USB-Drucker gekoppelt – Systemdruckvorschau wird verwendet.',
+        text: 'Systemdruck / iPadOS AirPrint Testbon wird geöffnet.',
       });
-      window.print();
+      setTimeout(() => window.print(), 100);
+      return;
+    }
+
+    if (printerStatus.mode === 'passprnt') {
+      const html = `<html><body style="font-family:monospace;font-size:24px;padding:12px;"><h2 style="text-align:center;">OSTALBMOBIL TESTBON</h2><p>Star PassPRNT Verbindung aktiv.<br>Rolle: ${printerStatus.paperWidth} mm<br>Wagen: ${driver.vehicleId}</p></body></html>`;
+      triggerStarPassPrnt(html, printerStatus.paperWidth);
       return;
     }
 
@@ -471,7 +512,11 @@ export default function App() {
         autoCut: printerStatus.autoCut,
         useAsciiFallback: printerStatus.useAsciiFallback,
       });
-      await sendBytesToPrinter(bytes);
+      if (printerStatus.mode === 'bridge') {
+        await sendBytesViaHttpBridge(printerStatus.bridgeUrl, bytes);
+      } else {
+        await sendBytesToPrinter(bytes);
+      }
       setFeedbackBanner({
         type: 'success',
         text: 'Testbon erfolgreich an Bondrucker gesendet.',
@@ -516,7 +561,11 @@ export default function App() {
       validationCode: generateValidationCode(),
     };
 
-    if (printerStatus.mode !== 'disconnected') {
+    const shouldUseSystemPrint =
+      printerStatus.mode === 'airprint' ||
+      (printerStatus.mode === 'disconnected' && triggerSystemPrintIfDisconnected);
+
+    if (printerStatus.mode === 'bluetooth' || printerStatus.mode === 'serial' || printerStatus.mode === 'bridge') {
       updatePrinterSettings({ isPrinting: true, lastError: null });
       try {
         const bytes = buildTicketEscPos(newTicket, driver, {
@@ -525,8 +574,13 @@ export default function App() {
           printQrCode: printerStatus.printQrCode,
           useAsciiFallback: printerStatus.useAsciiFallback,
         });
-        const via = await sendBytesToPrinter(bytes);
-        newTicket.printedVia = via;
+        if (printerStatus.mode === 'bridge') {
+          await sendBytesViaHttpBridge(printerStatus.bridgeUrl, bytes);
+          newTicket.printedVia = 'bridge';
+        } else {
+          const via = await sendBytesToPrinter(bytes);
+          newTicket.printedVia = via;
+        }
         setFeedbackBanner({
           type: 'success',
           text: `Fahrschein #${newTicket.ticketNumber} gedruckt (${formatEuro(newTicket.totalAmount)}).`,
@@ -536,11 +590,19 @@ export default function App() {
         updatePrinterSettings({ lastError: msg });
         setFeedbackBanner({
           type: 'error',
-          text: `Bluetooth-Druckfehler: ${msg}. Bon im Journal gespeichert.`,
+          text: `Druckfehler: ${msg}. Bon im Journal gespeichert.`,
         });
       } finally {
         updatePrinterSettings({ isPrinting: false });
       }
+    } else if (printerStatus.mode === 'passprnt') {
+      newTicket.printedVia = 'passprnt';
+      setFeedbackBanner({
+        type: 'success',
+        text: `Fahrschein #${newTicket.ticketNumber} an Star PassPRNT übergeben.`,
+      });
+      const html = buildTicketHtmlForPassPrnt(newTicket, driver, printerStatus.paperWidth);
+      setTimeout(() => triggerStarPassPrnt(html, printerStatus.paperWidth), 120);
     } else {
       setFeedbackBanner({
         type: 'success',
@@ -553,16 +615,16 @@ export default function App() {
     setCart([]);
     setCashGivenInput('');
 
-    if (printerStatus.mode === 'disconnected' && triggerSystemPrintIfDisconnected) {
+    if (shouldUseSystemPrint) {
       setTimeout(() => {
         window.print();
-      }, 120);
+      }, 150);
     }
   };
 
   const handleReprintTicket = async (ticket: IssuedTicket) => {
     setPreviewTicket(ticket);
-    if (printerStatus.mode !== 'disconnected') {
+    if (printerStatus.mode === 'bluetooth' || printerStatus.mode === 'serial' || printerStatus.mode === 'bridge') {
       updatePrinterSettings({ isPrinting: true, lastError: null });
       try {
         const bytes = buildTicketEscPos(ticket, driver, {
@@ -571,7 +633,11 @@ export default function App() {
           printQrCode: printerStatus.printQrCode,
           useAsciiFallback: printerStatus.useAsciiFallback,
         });
-        await sendBytesToPrinter(bytes);
+        if (printerStatus.mode === 'bridge') {
+          await sendBytesViaHttpBridge(printerStatus.bridgeUrl, bytes);
+        } else {
+          await sendBytesToPrinter(bytes);
+        }
         setFeedbackBanner({
           type: 'success',
           text: `Nachdruck #${ticket.ticketNumber} an Drucker gesendet.`,
@@ -582,6 +648,11 @@ export default function App() {
       } finally {
         updatePrinterSettings({ isPrinting: false });
       }
+    } else if (printerStatus.mode === 'passprnt') {
+      const html = buildTicketHtmlForPassPrnt(ticket, driver, printerStatus.paperWidth);
+      triggerStarPassPrnt(html, printerStatus.paperWidth);
+    } else if (printerStatus.mode === 'airprint') {
+      setTimeout(() => window.print(), 120);
     } else {
       setIsJournalModalOpen(false);
       setIsReceiptModalOpen(true);
@@ -589,7 +660,7 @@ export default function App() {
   };
 
   const handlePrintShiftReport = async () => {
-    if (printerStatus.mode !== 'disconnected') {
+    if (printerStatus.mode === 'bluetooth' || printerStatus.mode === 'serial' || printerStatus.mode === 'bridge') {
       updatePrinterSettings({ isPrinting: true, lastError: null });
       try {
         const bytes = buildShiftReportEscPos(issuedTickets, driver, {
@@ -597,7 +668,11 @@ export default function App() {
           autoCut: printerStatus.autoCut,
           useAsciiFallback: printerStatus.useAsciiFallback,
         });
-        await sendBytesToPrinter(bytes);
+        if (printerStatus.mode === 'bridge') {
+          await sendBytesViaHttpBridge(printerStatus.bridgeUrl, bytes);
+        } else {
+          await sendBytesToPrinter(bytes);
+        }
         setFeedbackBanner({
           type: 'success',
           text: 'Schichtbericht (Z-Bon) erfolgreich gedruckt.',
@@ -608,10 +683,13 @@ export default function App() {
       } finally {
         updatePrinterSettings({ isPrinting: false });
       }
+    } else if (printerStatus.mode === 'passprnt') {
+      const html = buildShiftHtmlForPassPrnt(issuedTickets, driver, printerStatus.paperWidth);
+      triggerStarPassPrnt(html, printerStatus.paperWidth);
     } else {
       setFeedbackBanner({
         type: 'info',
-        text: 'Für direkten Z-Bon-Druck bitte Bluetooth/USB-Bondrucker koppeln.',
+        text: 'Für direkten Z-Bon-Druck bitte Bluetooth-, Bridge- oder PassPRNT-Modus wählen.',
       });
     }
   };
@@ -748,7 +826,8 @@ export default function App() {
   };
 
   return (
-    <div className="min-h-screen flex flex-col bg-[#F3F5F8] dark:bg-[#0B111B] text-slate-900 dark:text-slate-100">
+    <>
+    <div className="no-print min-h-screen flex flex-col bg-[#F3F5F8] dark:bg-[#0B111B] text-slate-900 dark:text-slate-100">
       {/* Top Bar (Strict 3-Zone Contract) */}
       <header className="sticky top-0 z-30 h-14 sm:h-16 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 px-4 lg:px-6 flex items-center justify-between gap-4 sm:gap-8">
         {/* Zone 1: Single-line Brand Wordmark */}
@@ -1416,8 +1495,16 @@ export default function App() {
                 <span>
                   {printerStatus.isPrinting
                     ? 'Druckt auf Bondrucker...'
-                    : printerStatus.mode !== 'disconnected'
+                    : printerStatus.mode === 'bluetooth'
                     ? 'Fahrschein drucken (Bluetooth)'
+                    : printerStatus.mode === 'passprnt'
+                    ? 'Fahrschein drucken (PassPRNT)'
+                    : printerStatus.mode === 'airprint'
+                    ? 'Fahrschein drucken (AirPrint)'
+                    : printerStatus.mode === 'bridge'
+                    ? 'Fahrschein drucken (Bridge)'
+                    : printerStatus.mode === 'serial'
+                    ? 'Fahrschein drucken (USB)'
                     : 'Fahrschein ausstellen & drucken'}
                 </span>
               </button>
@@ -1485,17 +1572,6 @@ export default function App() {
         </button>
       </div>
 
-      {/* Dedicated Hidden-from-screen Print Target for Thermal Browser Print */}
-      <div className="hidden print:block">
-        <ThermalReceiptPreview
-          ticket={activeReceiptToDisplay}
-          driver={driver}
-          paperWidth={printerStatus.paperWidth}
-          showQrCode={printerStatus.printQrCode}
-          isPrintTarget={true}
-        />
-      </div>
-
       {/* Thermal Receipt Full Preview Modal */}
       {isReceiptModalOpen && (
         <div
@@ -1523,14 +1599,33 @@ export default function App() {
                 showQrCode={printerStatus.printQrCode}
               />
             </div>
-            <div className="px-5 py-3.5 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
-              <button
-                onClick={() => window.print()}
-                className="min-h-[44px] px-4 py-2 rounded-xl bg-[#0057A3] hover:bg-[#004685] text-white text-xs font-bold flex items-center gap-2 cursor-pointer"
-              >
-                <Printer className="w-4 h-4" />
-                <span>Systemdruck / PDF</span>
-              </button>
+            <div className="px-5 py-3.5 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={() => window.print()}
+                  className="min-h-[44px] px-4 py-2 rounded-xl bg-[#0057A3] hover:bg-[#004685] text-white text-xs font-bold flex items-center gap-2 cursor-pointer"
+                >
+                  <Printer className="w-4 h-4" />
+                  <span>AirPrint / PDF</span>
+                </button>
+                <button
+                  onClick={() => {
+                    const bytes = buildTicketEscPos(activeReceiptToDisplay, driver, {
+                      paperWidth: printerStatus.paperWidth,
+                      autoCut: printerStatus.autoCut,
+                      printQrCode: printerStatus.printQrCode,
+                      useAsciiFallback: printerStatus.useAsciiFallback,
+                    });
+                    downloadEscPosFile(
+                      bytes,
+                      `fahrschein-${activeReceiptToDisplay.ticketNumber}.bin`
+                    );
+                  }}
+                  className="min-h-[44px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                >
+                  ESC/POS (.bin)
+                </button>
+              </div>
               <button
                 onClick={() => setIsReceiptModalOpen(false)}
                 className="min-h-[44px] px-4 py-2 rounded-xl bg-slate-200 dark:bg-slate-800 text-slate-900 dark:text-white text-xs font-bold cursor-pointer"
@@ -1549,6 +1644,7 @@ export default function App() {
         status={printerStatus}
         onConnectBluetooth={handleConnectBluetooth}
         onConnectSerial={handleConnectSerial}
+        onSelectMode={handleSelectIPadMode}
         onDisconnect={handleDisconnectPrinter}
         onTestPrint={handleTestPrint}
         onUpdateSettings={updatePrinterSettings}
@@ -1567,5 +1663,17 @@ export default function App() {
         onResetShift={handleResetShift}
       />
     </div>
+
+    {/* Dedicated Print-Only Sheet (Safari/iPadOS AirPrint compatible) */}
+    <div className="print-only-sheet">
+      <ThermalReceiptPreview
+        ticket={activeReceiptToDisplay}
+        driver={driver}
+        paperWidth={printerStatus.paperWidth}
+        showQrCode={printerStatus.printQrCode}
+        isPrintTarget={true}
+      />
+    </div>
+    </>
   );
 }

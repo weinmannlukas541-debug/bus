@@ -362,6 +362,15 @@ interface SerialConnectionHandle {
 let bleHandle: BluetoothConnectionHandle | null = null;
 let serialHandle: SerialConnectionHandle | null = null;
 
+export function isAppleTouchDevice(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  const isIOSUA = /iPad|iPhone|iPod/.test(ua);
+  const isIPadOSDesktopUA =
+    ua.includes('Macintosh') && typeof navigator.maxTouchPoints === 'number' && navigator.maxTouchPoints > 1;
+  return isIOSUA || isIPadOSDesktopUA;
+}
+
 export function isWebBluetoothSupported(): boolean {
   return typeof navigator !== 'undefined' && 'bluetooth' in navigator;
 }
@@ -375,7 +384,7 @@ export async function connectBluetoothPrinter(
 ): Promise<{ deviceName: string }> {
   if (typeof navigator === 'undefined' || !navigator.bluetooth) {
     throw new Error(
-      'Web Bluetooth wird in diesem Browser nicht unterstützt. Bitte Chrome/Edge auf Android, Tablet oder Desktop nutzen oder Systemdruck verwenden.'
+      'Web Bluetooth wird in Safari auf iPadOS/iOS von Apple blockiert. Nutzen Sie den iPadOS-Druckmodus (AirPrint, Star PassPRNT, Print-Bridge) oder öffnen Sie diese Seite im kostenlosen iPad-Browser "Bluefy".'
     );
   }
 
@@ -459,8 +468,9 @@ export async function disconnectPrinter(): Promise<void> {
 export async function sendBytesToPrinter(bytes: Uint8Array): Promise<'bluetooth' | 'serial'> {
   if (bleHandle) {
     const ch = bleHandle.characteristic;
-    // BLE MTU safe chunking (100 bytes per packet, fallback to 20 if needed)
-    const chunkSize = 80;
+    // iOS/iPadOS CoreBluetooth (e.g. via Bluefy) prefers 20-byte BLE packets
+    const chunkSize = isAppleTouchDevice() ? 20 : 80;
+    const delayMs = isAppleTouchDevice() ? 35 : 25;
     for (let offset = 0; offset < bytes.length; offset += chunkSize) {
       const chunk = bytes.slice(offset, offset + chunkSize);
       if (ch.properties.writeWithoutResponse) {
@@ -468,7 +478,7 @@ export async function sendBytesToPrinter(bytes: Uint8Array): Promise<'bluetooth'
       } else {
         await ch.writeValueWithResponse(chunk);
       }
-      await new Promise((res) => setTimeout(res, 25));
+      await new Promise((res) => setTimeout(res, delayMs));
     }
     return 'bluetooth';
   }
@@ -485,3 +495,159 @@ export async function sendBytesToPrinter(bytes: Uint8Array): Promise<'bluetooth'
 
   throw new Error('Kein Drucker verbunden.');
 }
+
+function escapeHtml(str: string): string {
+  return str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+/**
+ * Generates clean compact receipt HTML for Star PassPRNT on iPadOS/iOS Safari.
+ */
+export function buildTicketHtmlForPassPrnt(
+  ticket: IssuedTicket,
+  driver: DriverConfig,
+  paperWidth: PrinterPaperWidth
+): string {
+  const widthPx = paperWidth === 58 ? 384 : 576;
+  const dateStr = formatDateDE(ticket.timestamp);
+  const timeStr = formatTimeDE(ticket.timestamp).slice(0, 5);
+  const stepText =
+    ticket.tariffStep === 'K'
+      ? 'Kurzstrecke'
+      : ticket.tariffStep === 'N'
+      ? 'Gesamtnetz OstalbMobil'
+      : `Preisstufe ${ticket.tariffStep}`;
+
+  const rows = ticket.items
+    .map(
+      (i) =>
+        `<tr><td style="font-weight:bold;">${i.quantity > 1 ? `${i.quantity}x ` : ''}${escapeHtml(
+          i.productName
+        )}${i.isReturnTrip ? ' (Hin/Rück)' : ''}</td><td style="text-align:right;font-weight:bold;white-space:nowrap;">${formatMoneyPlain(
+          i.unitPrice * i.quantity
+        )}</td></tr><tr><td colspan="2" style="font-size:18px;padding-bottom:6px;">${escapeHtml(
+          i.validityLabel
+        )}</td></tr>`
+    )
+    .join('');
+
+  return `<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+    body{font-family:monospace;width:${widthPx}px;margin:0;padding:8px;color:#000;font-size:22px;line-height:1.3;}
+    h1{text-align:center;font-size:32px;margin:0;}
+    .sub{text-align:center;font-size:20px;margin:2px 0 8px 0;}
+    .hr{border-top:2px dashed #000;margin:8px 0;}
+    table{width:100%;border-collapse:collapse;}
+    .tot{font-size:28px;font-weight:bold;}
+  </style></head><body>
+    <h1>OSTALBMOBIL</h1>
+    <div class="sub">${escapeHtml(driver.companyName)}<br>FAHRSCHEIN / TICKET</div>
+    <div class="hr"></div>
+    <div>Linie ${escapeHtml(ticket.lineNumber)} &nbsp; ${dateStr} ${timeStr}</div>
+    <div>Beleg: ${escapeHtml(ticket.ticketNumber)} | ${escapeHtml(driver.vehicleId)}</div>
+    <div class="hr"></div>
+    <div><b>Von:</b> ${escapeHtml(ticket.originStop)} (Z${ticket.originZone})</div>
+    <div><b>Nach:</b> ${escapeHtml(ticket.destinationStop)} (Z${ticket.destinationZone})</div>
+    <div><b>Tarif:</b> ${escapeHtml(stepText)}</div>
+    <div class="hr"></div>
+    <table>${rows}</table>
+    <div class="hr"></div>
+    <table><tr class="tot"><td>GESAMT</td><td style="text-align:right;">${formatMoneyPlain(
+      ticket.totalAmount
+    )}</td></tr></table>
+    <div style="text-align:center;margin-top:12px;font-size:19px;">
+      Prüfcode: ${escapeHtml(ticket.validationCode)}<br>Gute Fahrt!
+    </div>
+  </body></html>`;
+}
+
+export function buildShiftHtmlForPassPrnt(
+  tickets: IssuedTicket[],
+  driver: DriverConfig,
+  paperWidth: PrinterPaperWidth
+): string {
+  const widthPx = paperWidth === 58 ? 384 : 576;
+  const active = tickets.filter((t) => !t.voided);
+  const totalRevenue = active.reduce((s, t) => s + t.totalAmount, 0);
+  const cashTotal = active.filter((t) => t.paymentMethod === 'bar').reduce((s, t) => s + t.totalAmount, 0);
+  const ecTotal = active.filter((t) => t.paymentMethod === 'ec').reduce((s, t) => s + t.totalAmount, 0);
+
+  return `<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+    body{font-family:monospace;width:${widthPx}px;margin:0;padding:8px;color:#000;font-size:22px;line-height:1.35;}
+    .hr{border-top:2px dashed #000;margin:8px 0;}
+    table{width:100%;border-collapse:collapse;}
+  </style></head><body>
+    <h2 style="text-align:center;margin:0;">OSTALBMOBIL Z-BON</h2>
+    <div style="text-align:center;">${escapeHtml(driver.companyName)}</div>
+    <div class="hr"></div>
+    <div>Fahrer: ${escapeHtml(driver.driverName)} (${escapeHtml(driver.driverId)})</div>
+    <div>Wagen: ${escapeHtml(driver.vehicleId)}</div>
+    <div class="hr"></div>
+    <table>
+      <tr><td>Gültige Vorgänge:</td><td style="text-align:right;">${active.length}</td></tr>
+      <tr><td>Bar-Einnahmen:</td><td style="text-align:right;">${formatMoneyPlain(cashTotal)}</td></tr>
+      <tr><td>EC / Kontaktlos:</td><td style="text-align:right;">${formatMoneyPlain(ecTotal)}</td></tr>
+      <tr><td><b>GESAMTUMSATZ:</b></td><td style="text-align:right;"><b>${formatMoneyPlain(totalRevenue)}</b></td></tr>
+    </table>
+  </body></html>`;
+}
+
+/**
+ * Triggers Star PassPRNT iOS/iPadOS App via URL scheme directly from Safari.
+ */
+export function triggerStarPassPrnt(html: string, paperWidth: PrinterPaperWidth): void {
+  const sizeCode = paperWidth === 58 ? '2' : '3'; // 2 = 2inch (58mm), 3 = 3inch (80mm)
+  const backUrl = encodeURIComponent(window.location.href);
+  const encodedHtml = encodeURIComponent(html);
+  const url = `starpassprnt://v1/print/nopreview?back=${backUrl}&size=${sizeCode}&html=${encodedHtml}`;
+  window.location.href = url;
+}
+
+/**
+ * Sends raw ESC/POS bytes to a local Wi-Fi / Bluetooth Print-Bridge endpoint (compatible with iPadOS Safari).
+ */
+export async function sendBytesViaHttpBridge(bridgeUrl: string, bytes: Uint8Array): Promise<void> {
+  const trimmed = bridgeUrl.trim();
+  if (!trimmed) {
+    throw new Error('Bitte eine gültige Bridge-URL angeben (z. B. http://192.168.1.50:9100/print).');
+  }
+
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  const base64 = btoa(binary);
+
+  const response = await fetch(trimmed, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      format: 'escpos-base64',
+      data: base64,
+    }),
+  });
+
+  if (!response.ok) {
+    throw new Error(`Print-Bridge Fehler (HTTP ${response.status}).`);
+  }
+}
+
+export function downloadEscPosFile(bytes: Uint8Array, filename: string): void {
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  const blob = new Blob([copy], { type: 'application/octet-stream' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+

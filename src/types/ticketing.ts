@@ -98,12 +98,18 @@ export interface IssuedTicket {
   cashChange?: number;
   voided: boolean;
   voidReason?: string;
-  printedVia: 'bluetooth' | 'serial' | 'browser' | 'vorschau';
+  printedVia: 'bluetooth' | 'serial' | 'airprint' | 'passprnt' | 'bridge' | 'browser' | 'vorschau';
   validationCode: string;
 }
 
 export type PrinterPaperWidth = 58 | 80;
-export type PrinterConnectionMode = 'disconnected' | 'bluetooth' | 'serial';
+export type PrinterConnectionMode =
+  | 'disconnected'
+  | 'bluetooth'
+  | 'serial'
+  | 'airprint'
+  | 'passprnt'
+  | 'bridge';
 
 export interface PrinterStatus {
   mode: PrinterConnectionMode;
@@ -112,6 +118,7 @@ export interface PrinterStatus {
   autoCut: boolean;
   printQrCode: boolean;
   useAsciiFallback: boolean;
+  bridgeUrl: string;
   isPrinting: boolean;
   lastError: string | null;
 }
